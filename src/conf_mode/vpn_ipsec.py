@@ -33,7 +33,9 @@ from vyos.configdict import leaf_node_changed
 from vyos.configverify import verify_interface_exists
 from vyos.configverify import dynamic_interface_pattern
 from vyos.defaults import directories
+from vyos.defaults import fwmark_ipsec_tunnel
 from vyos.ifconfig import Interface
+from vyos.ifconfig.tunnel import TunnelIf
 from vyos.pki import encode_public_key
 from vyos.pki import load_private_key
 from vyos.pki import wrap_certificate
@@ -49,6 +51,7 @@ from vyos.utils.network import interface_exists
 from vyos.utils.dict import dict_search
 from vyos.utils.dict import dict_search_args
 from vyos.utils.process import call
+from vyos.utils.process import cmdl
 from vyos.utils.vti_updown_db import open_vti_updown_db_for_create_or_update
 from vyos.utils.vti_updown_db import remove_vti_updown_db
 from vyos import ConfigError
@@ -58,6 +61,9 @@ airbag.enable()
 
 dhcp_wait_attempts = 2
 dhcp_wait_sleep = 1
+
+# needs to be bigger than IPsec policies
+safeguard_policy_priority = 500000
 
 swanctl_dir        = '/etc/swanctl'
 charon_conf        = '/etc/strongswan.d/charon.conf'
@@ -131,6 +137,50 @@ def _cleanup_default_prefixes(ipsec: dict, default_values: dict):
                     if prefix is not None:
                         del tunnel_defaults['remote']['prefix']
 
+
+#set vpn ipsec profile NHRPVPN bind tunnel tun100
+def _get_ipsec_bind_tunnels(ipsec_conf):
+    ret = set()
+    for _, profile in ipsec_conf.get('profile', {}).items():
+        ret |= set(profile.get('bind', {}).get('tunnel', []))
+    return ret
+
+
+common_xfrm_safeguard_policy_options = ['proto', 'gre', 'mark', str(fwmark_ipsec_tunnel), 'dir', 'out']
+def _install_xfrm_ipsec_safeguard_policy():
+    print("HEDROK _install_xfrm_ipsec_safeguard_policy")
+    # Returns 2 if policy already exists
+    cmdl(['ip', 'xfrm', 'policy', 'add']
+         + common_xfrm_safeguard_policy_options
+         + ['action', 'block', 'priority', str(safeguard_policy_priority)],
+         expect=[0, 2])
+
+def _remove_xfrm_ipsec_safeguard_policy():
+    print("HEDROK _remove_xfrm_ipsec_safeguard_policy")
+    # Returns 2 if policy doesn't exists
+    cmdl(['ip', 'xfrm', 'policy', 'del']
+         + common_xfrm_safeguard_policy_options,
+         expect=[0, 2])
+
+def _update_tunnel_fwmarks(configured_tunnels, tunnels):
+    print(f"HEDROK _update_tunnel_fwmarks {configured_tunnels=}, {tunnels=}")
+    for tunnel, tunnel_conf in configured_tunnels.items():
+         tun_obj = TunnelIf(tunnel, encapsulation=tunnel_conf['encapsulation'])
+         cur_fwmark = tun_obj.get_fwmark()
+         need_safeguard = tunnel in tunnels
+         print(f"HEDROK _update_tunnel_fwmarks for {tunnel=}: {cur_fwmark=}, {need_safeguard=}")
+         if need_safeguard:
+            if cur_fwmark != fwmark_ipsec_tunnel:
+                print(f"HEDROK _update_tunnel_fwmarks for {tunnel=}: setting {fwmark_ipsec_tunnel}")
+                tun_obj.set_fwmark(fwmark_ipsec_tunnel)
+         else:
+            # remove mark only if it equals fwmark_ipsec_tunnel
+            # otherwise don't touch it
+            if cur_fwmark == fwmark_ipsec_tunnel:
+                print(f"HEDROK _update_tunnel_fwmarks for {tunnel=}: setting 0")
+                tun_obj.set_fwmark('0')
+
+
 def get_config(config=None):
     if config:
         conf = config
@@ -148,6 +198,8 @@ def get_config(config=None):
     ipsec['nhrp_exists'] = conf.exists(['protocols', 'nhrp', 'tunnel'])
     if ipsec['nhrp_exists']:
         set_dependents('nhrp', conf)
+
+    ipsec['tunnel_interfaces'] = conf.get_config_dict(['interfaces', 'tunnel']).get('tunnel', {})
 
     if not conf.exists(base):
         ipsec.update({'deleted' : ''})
@@ -473,6 +525,11 @@ def verify(ipsec):
                     vti_interface = ra_conf['bind']
                     if not interface_exists(vti_interface):
                         raise ConfigError(f'VTI interface {vti_interface} for remote-access connection {name} does not exist!')
+
+                    for tunnel in _get_ipsec_bind_tunnels(ipsec):
+                        encap = ipsec['tunnel_interfaces'][tunnel]['encapsulation']
+                        if encap != 'gre':
+                            raise ConfigError(f'Interface {tunnel} has encapsulation {encap}, but only "gre" is allowed for IPSEC tunnels')
 
                     if 'disable' not in ra_conf:
                         ipsec['enabled_vti_interfaces'].add(vti_interface)
@@ -940,11 +997,24 @@ def generate(ipsec):
 
 
 def apply(ipsec):
+    tunnels = _get_ipsec_bind_tunnels(ipsec)
+
+    configured_tunnels = ipsec.get('tunnel_interfaces', {})
     systemd_service = 'strongswan.service'
     if not ipsec or 'deleted' in ipsec:
         call(f'systemctl stop {systemd_service}')
         remove_vti_updown_db()
+
+        _remove_xfrm_ipsec_safeguard_policy()
+        _update_tunnel_fwmarks(configured_tunnels, set())
     else:
+        tunnels = _get_ipsec_bind_tunnels(ipsec)
+        if tunnels:
+            _install_xfrm_ipsec_safeguard_policy()
+        else:
+            _remove_xfrm_ipsec_safeguard_policy()
+        _update_tunnel_fwmarks(configured_tunnels, tunnels)
+
         call(f'systemctl reload-or-restart {systemd_service}')
         if ipsec['enabled_vti_interfaces']:
             with open_vti_updown_db_for_create_or_update() as db:

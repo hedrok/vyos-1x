@@ -96,6 +96,16 @@ rt_global_table = rt_symbolic_names['main']
 fragment_mark_bit = '0x80000000'
 user_mark_mask = '0x7fffffff'
 
+# tunnel fwmark that will be used for XFRM policy to filter outbound
+# non-encrypted packets.
+# If there is transit GRE traffic with same mark it will be silently dropped.
+# This is random number, but the following was considered:
+# src/conf_mode/policy_route.py sets mark to
+#   table_mark = 0x7FFFFFFF - vrf_table_id
+# max vrf_table_id is 65535 (limited in interface-definitions/vrf.xml.in)
+# so this value is also out of that range.
+fwmark_ipsec_tunnel = '0x7162afb9'
+
 # Loads nft rules with an hour match again whenever the UTC offset changes
 nft_time_refresh = f'{base_dir}/vyos-nft-time-refresh.py'
 

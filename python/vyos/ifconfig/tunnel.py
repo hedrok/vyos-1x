@@ -16,7 +16,10 @@
 # https://developers.redhat.com/blog/2019/05/17/an-introduction-to-linux-virtual-interfaces-tunnels/
 # https://community.hetzner.com/tutorials/linux-setup-gre-tunnel
 
+import json
+
 from vyos.ifconfig.interface import Interface
+from vyos.ifconfig.interface import _jmes_search
 from vyos.utils.dict import dict_search
 from vyos.utils.assertion import assert_list
 
@@ -73,18 +76,33 @@ class TunnelIf(Interface):
         'parameters.ipv6.tclass'          : 'tclass',
     }
 
-    # TODO: This is surely used for more than tunnels
-    # TODO: could be refactored elsewhere
-    _command_set = {
-        **Interface._command_set,
-        **{
+    _command_get = \
+        Interface._command_get \
+        | {
+            'fwmark': {
+                'shellcmd': 'ip -json -detail link list dev {ifname}',
+                'format': lambda j: _jmes_search('[*].linkinfo.info_data.fwmark | [0]', json.loads(j)),
+            },
+        }
+
+    _command_set = \
+        Interface._command_set \
+        | {
+            # TODO: This is surely used for more than tunnels
+            # TODO: could be refactored elsewhere
             'multicast': {
                 'validate': lambda v: assert_list(v, ['enable', 'disable']),
                 'convert': enable_to_on,
                 'shellcmd': 'ip link set dev {ifname} multicast {value}',
             },
+
+            # used from src/conf_mode/vpn_ipsec.py to drop non-encrypted packets on
+            # encrypted tunnels. When adding other usages of tunnel's fwmark
+            # make sure there are no conflicts
+            'fwmark': {
+                'shellcmd': 'ip link set dev {ifname} type {encapsulation} fwmark {value}',
+            },
         }
-    }
 
     def __init__(self, ifname, **kargs):
         # T3357: we do not have the 'encapsulation' in kargs when calling this
@@ -159,6 +177,16 @@ class TunnelIf(Interface):
     def set_multicast(self, enable):
         """ Change the MULTICAST flag on the device """
         return self.set_interface('multicast', enable)
+
+    def get_fwmark(self):
+        mark = self.get_interface('fwmark')
+        # ip doesn't output zero fwmark
+        if mark is None:
+            mark = '0'
+        return mark
+
+    def set_fwmark(self, fwmark):
+        return self.set_interface('fwmark', fwmark)
 
     def update(self, config):
         """ General helper function which works on a dictionary retrieved by
